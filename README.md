@@ -24,13 +24,14 @@
 
 ## 解决什么问题
 
-swag v2 生成的 OpenAPI 3.1 里，有三处信息 Apifox 用不上：
+swag v2 生成的 OpenAPI 3.1 里，有四处信息 Apifox 用不上：
 
 | swag 的输出 | 问题 | 本工具生成 |
 | --- | --- | --- |
 | `x-nullable: true` | Apifox 更认 `type: 'null'`，`any` 字段被当成普通类型 | 保留描述性键 + `type: 'null'` |
 | `enum` + `x-enum-varnames` + `x-enum-comments` | 枚举项的中文说明在 Apifox 里不显示 | `x-apifox-enum`（`value` / `name` / `description`） |
 | `x-example` | swag 丢弃数组的 `example()`，只能靠参数扩展带出示例 | 改名成 `example`，`[a,b]` 展开成 YAML 列表 |
+| Go 字段的 `title:"..."` | swag v2 的 OpenAPI 3.1 解析器不读这个 tag | 从源码读取并写回 schema 属性的 `title:` |
 
 此外还能从字段注释、`@Param ... Enums(...)`、中文说明（`1-禁用，2-启用`、`+ 日常收支：1`）、query 参数父级 description、`$ref` 指向的 schema 等位置补全枚举标签。
 
@@ -254,14 +255,15 @@ swag-apifox build -- "--exclude './vendor dir' --parseDepth 1"
 ## 做了哪些转换
 
 1. **`x-nullable` → `type: 'null'`**：Go 结构体标签 `extensions:"x-nullable"` 会被 swag 输出成 `x-nullable: true`；Apifox 更认 `type: 'null'`。整段节点重建，只保留 `description / example / title / form` 四个描述性键。
-2. **schema 级枚举 → `x-apifox-enum`**：swag 为具名常量类型生成 `enum` + `x-enum-varnames` + `x-enum-comments`，工具按 varnames 的位置把中文注释对齐成：
+2. **`title` struct tag → schema `title:`**：swag v1 会读 `title:"区域坐标"`，但 v2 的 `--v3.1` 解析器（`field_parserv3.go`）没有实现。本工具直接从项目 Go 源码读这个 tag，按 `包名.结构体名` + JSON 字段名写回 `components.schemas`；与 `x-nullable` 节点重建也不会互相覆盖。
+3. **schema 级枚举 → `x-apifox-enum`**：swag 为具名常量类型生成 `enum` + `x-enum-varnames` + `x-enum-comments`，工具按 varnames 的位置把中文注释对齐成：
    ```yaml
    x-apifox-enum:
      - value: 1
        name: ''
        description: 禁用
    ```
-3. **字段/参数级枚举**：从字段注释、`@Param ... Enums(...)`、内联中文说明（`1-禁用，2-启用`、`+ 日常收支：1`）、query 参数父级 description、`$ref` 指向的 schema，以及「唯一最佳匹配」推断中补全标签；必要时顺带生成 `enum:` 块。
+4. **字段/参数级枚举**：从字段注释、`@Param ... Enums(...)`、内联中文说明（`1-禁用，2-启用`、`+ 日常收支：1`）、query 参数父级 description、`$ref` 指向的 schema，以及「唯一最佳匹配」推断中补全标签；必要时顺带生成 `enum:` 块。
 
    标签从哪个字符开始由正则决定，**到哪里结束则由 `internal/labels/scanLabelEnd` 逐字符扫描决定**（正则只能一个字符一个字符地看，表达不了「括号要配对」）：
    - 括号外的空白、`，`、`,`、`、`、`；`、`;`、`/`、`。` 结束标签；
@@ -269,7 +271,7 @@ swag-apifox build -- "--exclude './vendor dir' --parseDepth 1"
    - 没有对应开头的 `）`/`)` 视为终点（它属于标签外面的文字）；扫描到文本结尾还留着未闭合的 `（` 时，**左括号及其后的内容整段丢弃**（`1 启用（默认` → `启用`）。
 
    也就是说括号里的补充说明只有「整段保留」和「整段丢弃」两种结果，不会出现 `读写（默认` 这种半个括号。
-4. **`x-example` → `example`**：swag 的 `example()` 对数组/对象类型直接丢弃（`defineType` 不认 array），参数扩展却能留下，所以 `extensions(x-example=[a,b])` 会出现在参数的 `schema` 里。工具把它改名成 `example`，方括号形式展开成 YAML 列表，数组参数也能有示例：
+5. **`x-example` → `example`**：swag 的 `example()` 对数组/对象类型直接丢弃（`defineType` 不认 array），参数扩展却能留下，所以 `extensions(x-example=[a,b])` 会出现在参数的 `schema` 里。工具把它改名成 `example`，方括号形式展开成 YAML 列表，数组参数也能有示例：
    ```yaml
    schema:
      type: array
@@ -278,12 +280,12 @@ swag-apifox build -- "--exclude './vendor dir' --parseDepth 1"
      - '2026-10-31'
    ```
    方括号不只是语法糖：`splitNotWrapped` 只在括号内保留逗号，没有它扩展会被拆成多个键。
-5. **幂等剥离**：每次运行先删掉上一轮生成的 `x-apifox-enum` 块（保留 `enum:`），再重新生成。
+6. **幂等剥离**：每次运行先删掉上一轮生成的 `x-apifox-enum` 块（保留 `enum:`），再重新生成。
    唯一例外是 operation 节点：它上面的 `enum` 只可能来自接口描述的误判，会连同 `x-apifox-enum` 一起删掉。
-6. **operation 描述不解析成枚举**：接口（有 `responses` 的节点）的 `description` 一律跳过枚举检测。
+7. **operation 描述不解析成枚举**：接口（有 `responses` 的节点）的 `description` 一律跳过枚举检测。
    否则 `code=200 成功，code=400 订单不存在` 这类说明会被当成 `enum: [200, 400]`，在 Apifox 接口标题下方渲染出一个错误的枚举框。
 
-默认启用 `example`、`enum`、`nullable` 三个 transformer。Apifox 导出里还有 `x-apifox-name`、`x-apifox-ordering`、`x-apifox-mock`、`x-apifox-orders`、`x-apifox-refs` 等字段，可按下面的方式扩展。
+默认启用 `example`、`enum`、`title`、`nullable` 四个 transformer。Apifox 导出里还有 `x-apifox-name`、`x-apifox-ordering`、`x-apifox-mock`、`x-apifox-orders`、`x-apifox-refs` 等字段，可按下面的方式扩展。
 
 ## 扩展新的 Apifox 字段
 

@@ -76,16 +76,28 @@ GET https://api.apifox.com/api/v1/projects/{projectId}/http-apis?page=1&perPage=
 `GET /api/v1/projects/{id}/export-openapi?oasVersion=3.1&scope=all` 返回 200 但响应体为空；
 `POST` 同端点返回 422 `Parameter is missing`。要拿到导入前备份需进一步摸清该端点的参数，**目前不要依赖它做回滚**。可改为在导入后用 `http-apis` 列表或 Apifox 自带的项目历史做核对。
 
-## 已知坑：apifox CLI 2.2.9 全部命令 400
+## apifox CLI：2.2.9 全 400 已解决，2.2.12 可用（2026-12-04 复测）
 
-现象：`auth status` 显示已登录，但 `auth whoami`、`project list`、`project get`、`team list`、`export`、`import auto-import list` 一律返回
+**历史问题（已过时）**：CLI 2.2.9 时，`auth status` 显示已登录，但 `auth whoami`、
+`project list`、`project get`、`team list`、`export`、`import auto-import list` 一律返回
 `{"success":false,...,"message":"Request failed with status code 400"}`，`whoami` 还提示「尚未登录」。
+当时排查确认不是令牌失效（同一令牌直连 HTTP 200）、不是网络（代理与直连都通），
+判断为 CLI 版本与后端接口不兼容。这是 **2.2.9 的历史状况，不要再按「CLI 不可用」处理**。
 
-排查结论：
-- 不是令牌失效：同一令牌直接请求 `GET /api/v1/user` 返回 200 并返回账号资料，`GET /api/v1/projects/9012981` 也返回 200。
-- 不是网络：curl 走代理与 `--noproxy` 直连都能到达服务器。
-- 因此是 CLI 版本与后端接口不兼容（CLI 发行于 2026-08，本机系统时间 2026-11）。
-- 应对：不要反复重试 CLI 命令，直接用本技能的脚本走 HTTP；或者升级 CLI（`npm i -g apifox-cli@latest`）后重新验证。
+**现状**：本机 `apifox` 已升级到 **2.2.12**，`apifox --version`、`--help`、
+`project get <id>`、`endpoint list --project <id>` 均正常返回 JSON。
+升级方式：`npm i -g apifox-cli@latest`。
+
+CLI 可直接导入，不必经过本技能的脚本：
+
+```sh
+apifox import --project <id> --format openapi --file docs/openapi.yaml
+```
+
+**但 CLI import 只做「导入」，不做增量刷新**：对已存在接口一律 ignore，不会刷新数据模型字段、
+不会改接口名称/说明/响应说明/参数定义、不会追加新增响应码（400/500 这类）、不会同步环境前置 URL。
+所以日常改了 DTO 字段、注解文案或新增响应码时，仍须跑 `pipeline.mjs`（它底层也走 HTTP API，
+CLI 可用与否不影响本脚本）。本技能继续直连 HTTP 而不依赖 CLI，好处是不受 CLI 版本兼容问题影响。
 
 ## 已知坑：改了模型字段，导入后 Apifox 上没变
 

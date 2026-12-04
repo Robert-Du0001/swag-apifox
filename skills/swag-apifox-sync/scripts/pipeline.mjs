@@ -36,11 +36,12 @@ const FLAGS = new Set([
   'verify-only', 'dry-run', 'help', 'refresh-schemas', 'no-refresh-schemas',
   'refresh-apis', 'no-refresh-apis',
   'refresh-env', 'no-refresh-env',
+  'reconcile-modules', 'no-reconcile-modules',
   'no-generate', 'generate-only', 'quiet', 'keep-swagger',
 ]);
 const VALUE_KEYS = new Set([
   'project', 'file', 'config', 'token', 'api-base-url', 'cli-version', 'api-version', 'timeout',
-  'schemas', 'max-schemas', 'apis', 'max-apis', 'root', 'swag-cmd', 'swag-args',
+  'schemas', 'max-schemas', 'apis', 'max-apis', 'examples-paths', 'root', 'swag-cmd', 'swag-args',
 ]);
 
 const USAGE = `用法:
@@ -70,10 +71,15 @@ const USAGE = `用法:
       --no-refresh-schemas  只导入接口，不动数据模型
       --schemas <a,b>       只刷新指定模型（逗号分隔）
       --max-schemas <n>     单次最多刷新多少个模型（默认 30）
-      --refresh-apis        导入后核对并刷新接口名称/说明/响应说明/参数定义（默认开启）
+      --refresh-apis        导入后核对并刷新接口名称/说明/响应说明/参数定义/新增响应码（默认开启）
       --no-refresh-apis     不改接口元数据（import 对已存在接口一律忽略）
       --apis <list>         只刷新指定接口，格式 "get /path"（逗号分隔）
       --max-apis <n>        单次最多刷新多少个接口（默认 50）
+      --examples-paths <list> 为指定接口生成 200 响应示例（方法+路径，逗号分隔）。
+                             swag v2 不生成响应示例，这里按本地模型属性示例递归拼出，
+                             只补不清；默认只处理 oneOf 响应
+      --reconcile-modules   把 moduleId=0 的新接口按 tag 归到主模块下同名目录（默认开启）
+      --no-reconcile-modules 不归位（模块外接口保持原样）
       --refresh-env         按 openapi.yaml 的 servers 同步环境前置 URL（默认开启）
       --no-refresh-env      不碰环境配置
       --verify-only         只校验令牌与项目 ID（不生成、不导入）
@@ -304,6 +310,7 @@ function readChildBlock(lines, startIndex, parentIndent) {
 function parsePropBlock(lines) {
   const spec = {
     description: '',
+    title: '',
     type: '',
     example: undefined,
     form: '',
@@ -315,7 +322,7 @@ function parsePropBlock(lines) {
     unsupported: [],
   };
   const KEYS_OK = new Set([
-    'description', 'type', 'example', 'form', '$ref', 'items', 'enum', 'x-apifox-enum',
+    'description', 'title', 'type', 'example', 'form', '$ref', 'items', 'enum', 'x-apifox-enum',
     'uniqueItems', 'format', 'x-nullable', 'extensions', 'nullable', 'x-enum-varnames', 'x-enum-comments',
   ]);
 
@@ -344,7 +351,8 @@ function parsePropBlock(lines) {
           i = j;
           continue;
         }
-        if (key === 'type') spec.type = yamlScalar(val);
+        if (key === 'title') spec.title = yamlScalar(val);
+        else if (key === 'type') spec.type = yamlScalar(val);
         else if (key === 'example') {
           if (val) {
             spec.example = yamlTypedScalar(val);
@@ -659,7 +667,8 @@ function parseFormDataExamples(lines, start) {
   return out;
 }
 
-// swag 为重复状态码生成 oneOf：解析 schema 下的 $ref 列表，供 Apifox 响应结构同步使用。
+// 解析响应 schema 下的模型引用：oneOf 是 `- $ref:` 列表，单个响应是直接写 `$ref:`。
+// oneOf 引用用于响应结构同步；单个引用仅用于按需生成响应示例。
 function parseResponseOneOf(lines, start) {
   const refs = [];
   let j = start + 1;
@@ -667,7 +676,7 @@ function parseResponseOneOf(lines, start) {
     const l = lines[j];
     if (!l.trim()) { j++; continue; }
     if (indentOf(l) <= 14) break;
-    const m = l.trim().match(/^-\s*\$ref:\s*['"]?(.+?)['"]?\s*$/);
+    const m = l.trim().match(/^(?:-\s*)?\$ref:\s*['"]?(.+?)['"]?\s*$/);
     if (m) {
       const name = refName(m[1]);
       if (name) refs.push(name);
@@ -700,7 +709,7 @@ function parseLocalOperations(yaml) {
     const mm = line.match(/^ {4}(get|post|put|patch|delete|head|options):\s*$/);
     if (mm && curPath) {
       flush();
-      curOp = { method: mm[1], path: curPath, name: '', description: '', responses: {}, responseSchemas: {}, parameters: [], formExamples: new Map(), oasEnum: [] };
+      curOp = { method: mm[1], path: curPath, name: '', description: '', responses: {}, responseSchemas: {}, parameters: [], formExamples: new Map(), oasEnum: [], tags: [] };
       continue;
     }
     if (!curOp) continue;
@@ -735,6 +744,25 @@ function parseLocalOperations(yaml) {
       i = j - 1;
       continue;
     }
+    if (indent === 6 && key[1] === 'tags') {
+      // tags 子项与 key 同缩进（swag 的 YAML 风格：`tags:` / `- 系统` 都是 indent 6）。
+      // Apifox 把 tag 当成接口归档目录名，必须采集才能跟随文档改动。
+      const vals = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const st = lines[j].trim();
+        if (!st) { j++; continue; }
+        if (indentOf(lines[j]) === 6 && /^-\s*/.test(st)) {
+          vals.push(stripQuotes(st.replace(/^-\s*/, '')));
+          j++;
+          continue;
+        }
+        break;
+      }
+      curOp.tags = vals;
+      i = j - 1;
+      continue;
+    }
     if (indent === 6 && key[1] === 'parameters') {
       const p = parseLocalParameters(lines, i);
       curOp.parameters = p.params;
@@ -763,6 +791,7 @@ function parseLocalOperations(yaml) {
         if (ind === 14 && code && /^schema:/.test(l.trim())) {
           const s = parseResponseOneOf(lines, j);
           if (s.refs.length > 1) curOp.responseSchemas[code] = { oneOf: s.refs };
+          else if (s.refs.length === 1) curOp.responseSchemas[code] = { single: s.refs[0] };
           j = s.next;
           continue;
         }
@@ -831,7 +860,21 @@ function buildSchemaExample(name, schemas, seen = new Set()) {
   return out;
 }
 
-function quickDiffers(local, remoteSchema) {
+// 数组属性的 items 期望值：本地是 $ref 时换成 Apifox 定义 ID，否则用标量类型。
+// 返回 null 表示本地没有 items 约束（不参与比对）；返回 false 表示引用找不到目标。
+function expectedItems(spec, nameToId) {
+  if (spec.type !== 'array') return null;
+  if (spec.itemsRef) {
+    const name = refName(spec.itemsRef);
+    const id = name && nameToId.get(name);
+    if (!id) return false;
+    return { $ref: `#/definitions/${id}` };
+  }
+  if (spec.itemsType) return { type: spec.itemsType };
+  return null;
+}
+
+function quickDiffers(local, remoteSchema, nameToId) {
   const props = remoteSchema?.properties || {};
   const remoteNames = Object.keys(props);
   if (remoteNames.length !== local.propOrder.length) return true;
@@ -844,7 +887,14 @@ function quickDiffers(local, remoteSchema) {
   if ((remoteSchema?.description || '') !== (local.description || '')) return true;
   for (const name of local.propOrder) {
     const spec = local.props.get(name);
+    // 本地写了才比对：线上手工补的标题/说明不删，避免陷入反复更新。
+    if (spec.description && (props[name]?.description || '') !== spec.description) return true;
+    if (spec.title && (props[name]?.title || '') !== spec.title) return true;
     if (!spec.ref && spec.type && props[name]?.type !== spec.type) return true;
+    // array 属性必须比对 items：早期导入可能只写了 type:array 而没有 items，
+    // Apifox 因此渲染不出元素结构（如 list 不是对象数组）。
+    const wantItems = expectedItems(spec, nameToId);
+    if (wantItems && JSON.stringify(props[name]?.items) !== JSON.stringify(wantItems)) return true;
     if (spec.example === undefined) continue;
     // examples 存的是「示例列表」，数组示例本身要作为一个整体元素，不能拆平。
     // 例如 example:[1,2]（array 类型的一个示例）应写 examples:[[1,2]]，而非 examples:[1,2]。
@@ -866,6 +916,7 @@ function buildPropValue(spec, nameToId) {
     if (!id) return { skip: `引用 ${spec.ref} 在 Apifox 中找不到对应模型` };
     const v = { $ref: `#/definitions/${id}` };
     if (spec.description) v.description = spec.description;
+    if (spec.title) v.title = spec.title;
     if (spec.form) v.form = spec.form;
     if (spec.enumValues.length) v.enum = spec.enumValues;
     if (spec.apifoxEnum) v['x-apifox-enum'] = spec.apifoxEnum;
@@ -875,6 +926,7 @@ function buildPropValue(spec, nameToId) {
 
   const v = {};
   if (spec.description) v.description = spec.description;
+  if (spec.title) v.title = spec.title;
   if (spec.type === 'array') {
     v.type = 'array';
     if (spec.itemsRef) {
@@ -929,9 +981,18 @@ function planUpdate(local, remote, nameToId) {
       clone.type = spec.type;
       patched.push(`${name} 类型 ${before}→${spec.type}`);
     }
+    const wantItems = expectedItems(spec, nameToId);
+    if (wantItems && JSON.stringify(clone.items) !== JSON.stringify(wantItems)) {
+      clone.items = wantItems;
+      patched.push(`${name} 元素类型`);
+    }
     if (spec.description && String(clone.description || '') !== spec.description) {
       clone.description = spec.description;
       patched.push(`${name} 说明`);
+    }
+    if (spec.title && String(clone.title || '') !== spec.title) {
+      clone.title = spec.title;
+      patched.push(`${name} 标题`);
     }
     if (spec.example !== undefined) {
       // 数组示例整体作为一个元素，不能拆平：example:[1,2] → examples:[[1,2]]。
@@ -1015,7 +1076,7 @@ async function refreshSchemas({ base, project, headers, token, timeout, local, o
     console.log(`[schemas] 已限定只核对：${names.join(', ') || '(无)'}`);
   }
 
-  const candidates = names.filter((n) => quickDiffers(local.get(n), remote.get(n).jsonSchema));
+  const candidates = names.filter((n) => quickDiffers(local.get(n), remote.get(n).jsonSchema, nameToId));
   console.log(`[schemas] 本地模型 ${local.size} 个，Apifox 模型 ${remote.size} 个；待核对 ${candidates.length} 个`);
   if (!candidates.length) return { updated: 0, skipped: 0, unchanged: names.length };
 
@@ -1191,6 +1252,13 @@ function apiMetaDiff(op, remote) {
   const addedParams = [];
   if (op.name && op.name !== (remote.name || '')) diffs.push(`名称「${remote.name || '(空)'}」→「${op.name}」`);
   if (op.description && op.description !== (remote.description || '')) diffs.push('接口说明');
+  // tag 对应 Apifox 的归类目录名，本地改了 tag 要跟着改（import 对已存在接口忽略）。
+  if ((op.tags || []).length) {
+    const remoteTags = Array.isArray(remote.tags) ? remote.tags : [];
+    if (JSON.stringify(remoteTags) !== JSON.stringify(op.tags)) {
+      diffs.push(`tag（${JSON.stringify(remoteTags)} → ${JSON.stringify(op.tags)}）`);
+    }
+  }
   const remoteEnum = remoteOasEnum(remote);
   const localEnum = op.oasEnum || [];
   if (JSON.stringify(remoteEnum) !== JSON.stringify(localEnum)) {
@@ -1199,10 +1267,17 @@ function apiMetaDiff(op, remote) {
   const remoteResp = new Map((remote.responses || []).map((r) => [String(r.code), r]));
   const respChanges = [];
   const respNameChanges = [];
+  const addedResponses = [];
   for (const [code, desc] of Object.entries(op.responses || {})) {
     if (!desc) continue;
     const remoteItem = remoteResp.get(code);
-    if (!remoteItem) continue;
+    if (!remoteItem) {
+      // 本地新增、线上还没有的响应码：记录待补，写回时整条追加（含 $ref schema）。
+      // import-data 对已存在接口一律忽略，不会补响应，只能靠这里的单条 PUT。
+      addedResponses.push({ code, desc });
+      diffs.push(`新增响应 ${code}`);
+      continue;
+    }
     if ((remoteItem.description || '') !== desc) {
       respChanges.push({ code, desc });
       diffs.push(`响应 ${code} 说明`);
@@ -1249,7 +1324,7 @@ function apiMetaDiff(op, remote) {
     diffs.push(`formData:${name} 示例`);
   }
 
-  return { diffs, respChanges, respNameChanges, addedParams, paramChanges, formChanges };
+  return { diffs, respChanges, respNameChanges, addedResponses, addedParams, paramChanges, formChanges };
 }
 
 async function refreshApis({ base, project, headers, timeout, ops, schemas, opts, only }) {
@@ -1263,6 +1338,10 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
     console.warn(`[apis] 拉取模型映射失败，oneOf 响应结构将跳过：${err.message}`);
   }
 
+  // --examples-paths：额外为这些接口生成 200 响应示例（swag v2 不会自己生成）。
+  const examplesPaths = new Set(String(opts['examples-paths'] || '').split(',').map((s) => s.trim().toLowerCase().replace(/\s+/g, ' ')).filter(Boolean));
+  if (examplesPaths.size) console.log(`[apis] 指定生成响应示例的接口：${[...examplesPaths].join(', ')}`);
+
   let keys = [...ops.keys()].filter((k) => remote.has(k));
   if (only.length) {
     const wanted = new Set(only.map((s) => s.toLowerCase().replace(/\s+/g, ' ')));
@@ -1275,10 +1354,11 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
   const candidates = [];
   for (const k of keys) {
     const op = ops.get(k);
-    const { diffs, respChanges, respNameChanges, addedParams, paramChanges } = apiMetaDiff(op, remote.get(k));
+    const { diffs, respChanges, respNameChanges, addedResponses, addedParams, paramChanges } = apiMetaDiff(op, remote.get(k));
     // 带 oneOf 的接口即使元数据一致也要进候选，才能把响应结构写进 Apifox。
     const hasOneOf = Object.values(op.responseSchemas || {}).some((s) => s?.oneOf?.length > 1);
-    if (diffs.length || hasOneOf) candidates.push({ key: k, diffs, respChanges, respNameChanges, addedParams, paramChanges, hasOneOf });
+    const wantExample = examplesPaths.has(k.toLowerCase());
+    if (diffs.length || hasOneOf || wantExample) candidates.push({ key: k, diffs, respChanges, respNameChanges, addedResponses, addedParams, paramChanges, hasOneOf, wantExample });
   }
   console.log(`[apis] 本地接口 ${ops.size} 个，Apifox 接口 ${remote.size} 个；待核对 ${candidates.length} 个`);
   if (!candidates.length) return { updated: 0, skipped: 0 };
@@ -1358,6 +1438,33 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
         }
       }
     }
+    // 按需为指定接口补 200 响应示例（单个 schema，非 oneOf）。按 oasKey 对齐、只补不清。
+    if (c.wantExample && !c.hasOneOf && schemas && schemas.size) {
+      const op = ops.get(c.key);
+      const single = op.responseSchemas?.['200']?.single;
+      if (single) {
+        const remoteResp = (cur.responses || []).find((r) => String(r.code) === '200');
+        if (remoteResp?.id) {
+          const data = JSON.stringify(buildSchemaExample(single, schemas) ?? {}, null, 4);
+          const next = [...(responseExamples || (Array.isArray(cur.responseExamples) ? cur.responseExamples : []))];
+          const idx = next.findIndex((x) => x.oasKey === single);
+          if (idx === -1) {
+            next.push({
+              id: crypto.randomUUID(), name: single, responseId: remoteResp.id,
+              data, description: '', oasKey: single, oasExtensions: '',
+            });
+            responseExamples = next;
+            schemaNotes.push('响应 200 示例 1 个');
+          } else if (next[idx].data !== data || String(next[idx].responseId) !== String(remoteResp.id)) {
+            next[idx] = { ...next[idx], responseId: remoteResp.id, data };
+            responseExamples = next;
+            schemaNotes.push('响应 200 示例');
+          }
+        }
+      } else {
+        console.warn(`[apis] ${c.key} 未解析到 200 响应模型，跳过示例生成`);
+      }
+    }
     // 元数据与响应结构/示例都无差异时不写回，避免每次执行都产生一次 PUT。
     if (!c.diffs.length && !schemaChanges.length && !responseExamples) continue;
 
@@ -1371,6 +1478,35 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
       if (schemaByCode.has(code)) out.jsonSchema = schemaByCode.get(code);
       return out;
     });
+    // 本地新增、线上还没有的响应码：整条追加（含 $ref schema）。
+    // import-data 对已存在接口一律忽略，不会补响应码，只能靠单条 PUT 落地。
+    // 结构按 Apifox GET 单条实测：id/name/code/contentType/jsonSchema/itemSchema/
+    // description/mediaType/headers/oasExtensions。$ref 用模型名映射到的定义 ID。
+    for (const a of c.addedResponses || []) {
+      const spec = (op.responseSchemas || {})[a.code];
+      let jsonSchema = {};
+      if (spec?.oneOf?.length > 1) {
+        const ids = spec.oneOf.map((n) => nameToId.get(n));
+        if (ids.every(Boolean)) jsonSchema = { oneOf: ids.map((id) => ({ $ref: `#/definitions/${id}` })) };
+        else console.warn(`[apis] ${c.key} 新增响应 ${a.code} 的 oneOf 模型未找到 Apifox 定义，schema 留空：${spec.oneOf.join(', ')}`);
+      } else if (spec?.single) {
+        const id = nameToId.get(spec.single);
+        if (id) jsonSchema = { $ref: `#/definitions/${id}` };
+        else console.warn(`[apis] ${c.key} 新增响应 ${a.code} 的模型 ${spec.single} 未找到 Apifox 定义，schema 留空`);
+      }
+      responses.push({
+        id: crypto.randomUUID(),
+        name: a.desc || '',
+        code: /^\d+$/.test(a.code) ? Number(a.code) : a.code,
+        contentType: 'json',
+        jsonSchema,
+        itemSchema: {},
+        description: a.desc || '',
+        mediaType: 'application/json',
+        headers: [],
+        oasExtensions: '{}',
+      });
+    }
 
     // 已有参数原样保留，只在对应 in 下追加本地新出现的参数
     const parameters = JSON.parse(JSON.stringify(cur.parameters || {}));
@@ -1433,7 +1569,7 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
       name: op.name || cur.name,
       method: cur.method,
       path: cur.path,
-      tags: cur.tags,
+      tags: (op.tags || []).length ? op.tags : cur.tags,
       description: op.description || cur.description || '',
       parameters,
       requestBody,
@@ -1461,6 +1597,115 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
   for (const s of skips) console.warn(`[apis] 跳过 ${s}`);
   console.log(`[apis] 完成：更新 ${updated} / 无需变更 ${candidates.length - updated - skipped} / 跳过 ${skipped}`);
   return { updated, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// 模块归位：OpenAPI 导入时新建的 tag 目录/接口会落到 moduleId=0（模块外），
+// 在 Apifox 的模块视图里看不到。这里把这类接口按本地 tag 归到主模块下的同名目录。
+// ---------------------------------------------------------------------------
+
+async function fetchModules({ base, project, headers, timeout }) {
+  const r = await request(`${base}/api/v1/projects/${project}/modules`, { headers, timeout });
+  if (r.status !== 200 || !r.json?.success) {
+    throw new Error(`拉取模块列表失败 HTTP ${r.status}：${r.json?.errorMessage || r.text.slice(0, 200)}`);
+  }
+  return r.json.data || [];
+}
+
+async function fetchApiFolders({ base, project, headers, timeout }) {
+  const r = await request(`${base}/api/v1/projects/${project}/api-folders?type=endpoint`, { headers, timeout });
+  if (r.status !== 200 || !r.json?.success) {
+    throw new Error(`拉取目录列表失败 HTTP ${r.status}：${r.json?.errorMessage || r.text.slice(0, 200)}`);
+  }
+  return r.json.data || [];
+}
+
+async function reconcileModules({ base, project, headers, timeout, ops, opts }) {
+  if (opts['no-reconcile-modules']) { console.log('[modules] 已按 --no-reconcile-modules 跳过'); return; }
+  const modules = await fetchModules({ base, project, headers, timeout });
+  if (!modules.length) { console.log('[modules] 项目无模块，跳过归位'); return; }
+  // 优先 OAS 模块（OpenAPI 导入对应的模块），否则取第一个。
+  const main = modules.find((m) => m.type === 'OAS') || modules[0];
+  const mainId = main.id;
+  const folders = await fetchApiFolders({ base, project, headers, timeout });
+  // 主模块下已有的顶层目录：name -> id（parentId=0 且 moduleId=mainId）
+  const byName = new Map();
+  for (const f of folders) {
+    if (Number(f.moduleId) === Number(mainId) && !f.parentId && !byName.has(f.name)) byName.set(f.name, f.id);
+  }
+
+  const remote = await fetchRemoteApis({ base, project, headers, timeout });
+  let moved = 0;
+  let created = 0;
+  let skipped = 0;
+  let moduleUnsupported = false;
+  const notes = [];
+  for (const [key, op] of ops) {
+    const listed = remote.get(key);
+    if (!listed) continue;
+    // 只处理 moduleId=0 的模块外接口；已在模块内的不动（避免误改手工归档）。
+    if (Number(listed.moduleId || 0) !== 0) continue;
+    const tag = (op.tags || [])[0];
+    if (!tag) { skipped++; continue; }
+
+    let folderId = byName.get(tag);
+    if (!folderId) {
+      const createdRes = await request(`${base}/api/v1/projects/${project}/api-folders`, {
+        method: 'POST', timeout, headers,
+        body: JSON.stringify({ name: tag, type: 'http', projectId: Number(project), parentId: 0, moduleId: mainId }),
+      });
+      if (createdRes.status < 200 || createdRes.status >= 300 || !createdRes.json?.success) {
+        skipped++;
+        notes.push(`${key}：建目录「${tag}」失败 HTTP ${createdRes.status}`);
+        continue;
+      }
+      folderId = createdRes.json.data?.id;
+      if (!folderId) { skipped++; notes.push(`${key}：建目录「${tag}」返回无 id`); continue; }
+      byName.set(tag, folderId);
+      created++;
+      notes.push(`建目录「${tag}」`);
+    }
+
+    const detailRes = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, { headers, timeout });
+    if (detailRes.status !== 200 || !detailRes.json?.success || !detailRes.json.data?.id) {
+      skipped++; notes.push(`${key}：读取详情失败`); continue;
+    }
+    const cur = detailRes.json.data;
+    const body = JSON.stringify({
+      name: cur.name, method: cur.method, path: cur.path, tags: cur.tags,
+      description: cur.description || '', parameters: cur.parameters || {},
+      requestBody: cur.requestBody, responses: cur.responses || [],
+      responseExamples: cur.responseExamples || [], status: cur.status,
+      auth: cur.auth, securityScheme: cur.securityScheme,
+      moduleId: mainId, folderId,
+      oasExtensions: cur.oasExtensions,
+    });
+    const put = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, {
+      method: 'PUT', body, headers, timeout,
+    });
+    if (put.status < 200 || put.status >= 300 || !put.json?.success) {
+      skipped++; notes.push(`${key}：归位失败 HTTP ${put.status} ${put.json?.errorMessage || ''}`);
+      continue;
+    }
+    // moduleId 是 Apifox 的只读派生字段：PUT 可能返回 200 但不改它。
+    // 重新 GET 验证；没生效就告警并停手，避免每次同步都做无效 PUT。
+    const verify = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, { headers, timeout });
+    const realModuleId = Number(verify.json?.data?.moduleId || 0);
+    if (realModuleId !== Number(mainId)) {
+      moduleUnsupported = true;
+      skipped++;
+      notes.push(`${key}：目录已归到「${tag}」，但接口 moduleId 仍为 ${realModuleId}（Apifox 不允许改，见下方提示）`);
+      continue;
+    }
+    moved++;
+    notes.push(`${key} → 「${main.name}」/「${tag}」`);
+  }
+  for (const n of notes) console.log(`[modules] ${n}`);
+  if (moduleUnsupported) {
+    console.warn('[modules] 注意：Apifox 接口的 moduleId 是只读派生字段，API 无法直接改。'
+      + '接口已归到主模块下的目录，但按模块筛选仍可能看不到；需在 Apifox 界面手动移动，或删除接口后重新导入。');
+  }
+  console.log(`[modules] 归位完成：移动 ${moved} / 建目录 ${created} / 跳过 ${skipped}（主模块「${main.name}」id=${mainId}）`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,6 +2009,16 @@ async function main() {
       } catch (err) {
         console.warn(`[warn] 接口元数据刷新失败（接口已导入成功）：${err.message}`);
       }
+    }
+  }
+
+  // OpenAPI 导入把新 tag 目录/接口建在 moduleId=0（模块外），模块视图看不到。
+  // 按本地 tag 归到主模块下的同名目录；已在模块内的接口不动。
+  if (!args['no-refresh-apis'] && !args['no-reconcile-modules']) {
+    try {
+      await reconcileModules({ base, project: opts.project, headers: h, timeout, ops: parseLocalOperations(yaml), opts });
+    } catch (err) {
+      console.warn(`[warn] 模块归位失败（接口已导入成功）：${err.message}`);
     }
   }
 

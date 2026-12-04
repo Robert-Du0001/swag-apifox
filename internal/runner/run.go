@@ -71,6 +71,7 @@ func Transform(doc *document.Document, cfg Config) (*transform.Stats, error) {
 		EnumLabelField: cfg.EnumLabelField,
 		StringEnums:    cfg.StringEnums,
 		Enable:         map[string]bool{},
+		Root:           cfg.Root,
 	}
 	for _, name := range cfg.Enable {
 		tcfg.Enable[name] = true
@@ -85,6 +86,7 @@ func Transform(doc *document.Document, cfg Config) (*transform.Stats, error) {
 		Config:      tcfg,
 		SchemaItems: transform.NewSchemaItems(),
 		Stats:       &transform.Stats{},
+		TitleLines:  map[int]string{},
 	}
 	edits, err := registry.ApplyAll(ctx)
 	if err != nil {
@@ -176,6 +178,7 @@ func PrintStats(w io.Writer, src string, st *transform.Stats, out string, lineCo
 	fmt.Fprintf(w, "  x-nullable -> null  : %d\n", st.NullCount)
 	fmt.Fprintf(w, "  schema enums        : %d\n", st.SchemaEnumCount)
 	fmt.Fprintf(w, "  field enums         : %d\n", st.FieldEnumCount)
+	fmt.Fprintf(w, "  struct titles       : %d\n", st.TitleCount)
 	fmt.Fprintf(w, "  output              : %s (%d lines)\n", out, lineCount)
 	done := "done."
 	if color {

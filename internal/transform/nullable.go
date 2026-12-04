@@ -66,6 +66,22 @@ func (t *Nullable) Apply(ctx *Context) ([]document.Edit, error) {
 			}
 		}
 		block = append(block, document.Spaces(p)+"type: 'null'")
+		// A title rebuilt from a Go struct tag lives outside swag's output, so
+		// inject it into the replacement block instead of emitting a second edit
+		// against the same line index.
+		if titleLine, ok := ctx.TitleLines[n.Start]; ok && titleLine != "" {
+			hasTitle := false
+			for _, line := range block {
+				if strings.HasPrefix(strings.TrimSpace(line), "title:") {
+					hasTitle = true
+					break
+				}
+			}
+			if !hasTitle {
+				last := len(block) - 1
+				block = append(block[:last], append([]string{titleLine}, block[last:]...)...)
+			}
+		}
 		edits = append(edits, document.Edit{
 			Index:  n.Start,
 			Remove: n.End - n.Start + 1,

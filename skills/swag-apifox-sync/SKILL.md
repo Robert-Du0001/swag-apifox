@@ -1,6 +1,6 @@
 ---
 name: swag-apifox-sync
-description: 两步流水线：先用 swag-apifox 生成 docs/openapi.yaml，再把它原样同步到 Apifox 项目（接口 + 数据模型）。当用户提出「更新 Apifox 文档」「同步接口文档到 Apifox」「把 openapi.yaml 传上去」「重新导入 Apifox」「Apifox 项目文档同步」「改了 swag 注解 / example 之后推一下文档」，或任何需要重新生成 OpenAPI 再上传的场景时使用。**硬规则：顺序固定为「先生成、后同步」，同步阶段绝不修改 openapi.yaml 的任何内容（不手改、不后处理、不补 example、不格式化）。** 也用于排查 apifox CLI 全部命令 400、令牌失效、项目 ID 不对、导入 422、模型字段没刷新、接口说明或新参数没刷新、文档被人手改导致同步中止等问题。
+description: 两步流水线：先用 swag-apifox 生成 docs/openapi.yaml，再把它原样同步到 Apifox 项目（接口 + 数据模型）。当用户提出「更新 Apifox 文档」「同步接口文档到 Apifox」「把 openapi.yaml 传上去」「重新导入 Apifox」「Apifox 项目文档同步」「改了 swag 注解 / example 之后推一下文档」，或任何需要重新生成 OpenAPI 再上传的场景时使用。**用户已设定默认行为：改了文档相关代码就自动跑完两步，不再询问。** 硬规则：顺序固定为「先生成、后同步」，同步阶段绝不修改 openapi.yaml 的任何内容（不手改、不后处理、不补 example、不格式化）。也用于排查 apifox CLI 全部命令 400、令牌失效、项目 ID 不对、导入 422、模型字段没刷新、接口说明或新参数没刷新、文档被人手改导致同步中止等问题。
 agent_created: true
 ---
 
@@ -16,18 +16,18 @@ agent_created: true
 ## 一条命令跑完两步（默认动作）
 
 ```bash
-node "$SKILL_DIR/scripts/pipeline.mjs" --project <你的 Apifox 项目 ID>
+node "C:/Users/duhan/.workbuddy/skills/swag-apifox-sync/scripts/pipeline.mjs" --project 9012981
 ```
-
-`$SKILL_DIR` 指本技能目录（例如 `~/.workbuddy/skills/swag-apifox-sync`）；Windows 下把它换成带盘符的绝对路径。
 
 在项目根目录执行即可。**项目 ID 必须显式传入**（`--project <id>` 或环境变量 `APIFOX_PROJECT_ID`），
 脚本不内置默认项目，避免把文档导到别的项目。其它默认值：文件 `docs/openapi.yaml`、
 生成命令 `swag-apifox build --color never -- --parseDependency --parseDepth 1`。
 
+Windows 下 `$HOME` 形式可能不被 node 解析，直接用上面这种带盘符的绝对路径。
+
 ## 默认行为：改完就同步，不要问
 
-若团队已约定「改了注解自动同步」，则：
+用户已明确要求「以后改了自动更新过去」，因此：
 
 - 只要本轮改过 DTO / swag 注解 / 路由，**直接跑整条流水线**，不要再问「要不要同步」。
 - 跑完用一两句话汇报：接口计数、数据模型计数、刷新了哪些模型。
@@ -54,7 +54,7 @@ node "$SKILL_DIR/scripts/pipeline.mjs" --project <你的 Apifox 项目 ID>
 [1/2] 生成：swag-apifox build --color never --quiet -- --parseDependency --parseDepth 1
 [1/2] 产出 .../docs/openapi.yaml（667691 字节，153 个路径 / 202 个操作，sha256 badaa19612cb…）
 [token] 来源 ...config.toml，前缀 afxp***（不显示完整值）
-[check] 项目 123456 = 示例项目（team 789）
+[check] 项目 9012981 = 云出纳（team 3337384）
 [2/2] 同步 .../docs/openapi.yaml（667691 字节，sha256 badaa19612cb…）
 [guard] 同步阶段只读取该文件：脚本不写入、不重排、不补字段、不格式化
 [result] 导入成功
@@ -94,16 +94,36 @@ node "$SKILL_DIR/scripts/pipeline.mjs" --project <你的 Apifox 项目 ID>
 包装；线上受影响的模型也已随流水线自动修正。复核方式：`--schemas <模型名>` 定向重跑，
 日志 `[schemas] 待核对 0` 即通过。
 
+**数组元素的类型 `items`（2026-11-25）**：`quickDiffers` / `planUpdate` 以前只比对数组属性的 `type`，
+不比对 `items`，导致早期导入只写了 `type: array`、没有 `items` 的模型一直不被修复，Apifox 渲染时
+`list` 不是对象数组、元素字段类型也不对。`expectedItems()` 现在按本地 `itemsRef`（换成 Apifox 定义 ID）
+或 `itemsType` 生成期望值，无差异不改、有差异补 `items`（日志 `[schemas] 已更新 X：更新 list 元素类型`）。
+
+**属性标题 `title` 与说明 `description`（2026-12-04）**：swag v2 的 OpenAPI 3.1 解析器不读
+Go 结构体的 `title` tag，`swag-apifox` 的 `title` transformer 会从源码补回 `title:`；但 `import-data`
+对已存在模型一律忽略，同步脚本以前也不比对这两个键，导致线上模型看不到标题。`quickDiffers`
+现在在本地非空时比对属性 `title` / `description`，`buildPropValue` / `planUpdate` 一并写入
+（日志 `[schemas] 已更新 X：box 标题`）。只补不清：本地没写的标题/说明保留线上值，不会反复更新。
+
 ## 接口元数据刷新也已内置
 
 `import-data` 对**已存在**的接口只会「忽略」，所以改了 `@Summary` / `@Description` / `@Failure`
 的文案，导入不会更新线上的接口。脚本导入后补一轮：
 
-1. 解析本地 `paths`（method + path、summary、description、各状态码 description、parameters）；
+1. 解析本地 `paths`（method + path、summary、description、各状态码 description、parameters、tags）；
+   tags 子项与 `tags:` 同缩进（swag 风格），采集后用于比对和接口归档。
 2. 拉 Apifox 接口列表比对（列表项本身就带这些字段，零额外请求）；
-3. 只对有差异的接口 `GET` 单条后 `PUT`：改名称/说明/响应说明，**追加本地新出现的参数**，
+3. 只对有差异的接口 `GET` 单条后 `PUT`：改名称/说明/响应说明/**tag**，**追加本地新出现的参数**，
    并**刷新已存在参数的定义**（见下）；请求体、普通响应 `$ref`、参数 `id`/`enable` 等结构原样传回（多态响应除外，见下）；
-4. **只补不清（针对资源，不针对字段）**：本地 `@Description` 为空时不会把线上已有的说明冲掉；
+   tag 改了能同步（2026-12-04 加）：本地 tag 与线上不同就写回本地值，import 对已存在接口忽略、不会改 tag。
+4. **追加本地新出现、线上还没有的响应码**（2026-12-02 加）：之前 `[apis]` 只刷新已存在响应的说明，
+   本地新增的响应码（如新加的 `@Failure 400 ...`）会被 `import-data` 的「已存在接口一律忽略」吞掉，
+   永远到不了 Apifox。现在按 code 比对，线上缺失的响应码整条追加，结构按 GET 单条实测：
+   `id`（uuid）/ `name` / `code` / `contentType` / `jsonSchema`（`$ref` 用模型名映射到的定义 ID）/
+   `itemSchema` / `description` / `mediaType` / `headers` / `oasExtensions`。
+   `name` 与 `description` 都取本地状态码说明（只补新增项，不动线上已有响应）。日志：`[apis] 已更新 X：新增响应 400`。
+   幂等：补过一次后第二跑 `待核对 0`，不会重复追加。
+5. **只补不清（针对资源，不针对字段）**：本地 `@Description` 为空时不会把线上已有的说明冲掉；
    本地文档里没有的线上参数保留；参数 `title` 等未管理字段原样保留，`example` 则按本地有值才覆盖。
 
 ### 同一状态码多种返回（`oneOf` 响应结构）
@@ -133,6 +153,11 @@ Apifox 把示例存在接口对象的 `responseExamples`（**不在** `responses
 **只补不清**，手工加的其它示例不会被删；示例名就是模型名，如
 `dto.OkResponse-dto_AttachmentSpaceResponse`（有数据）与 `dto.NullResponse`（`data: null`）。
 日志形如 `[apis] 已更新 xxx：响应 200 示例 2 个`；复核读接口详情的 `responseExamples[].data`。
+
+**单 schema 响应按需生成示例（2026-11-25）**：默认只对 oneOf 响应生成示例。要让普通单 `$ref`
+响应也有示例，用 `--examples-paths "get /companies/{company_id}/xxx,post /yyy"` 指定（方法+路径，
+逗号分隔，空格不敏感）。`parseResponseOneOf` 同时识别 `schema: {$ref: ...}`（单个）和 `oneOf` 列表；
+单个响应生成一条示例，`oasKey` 是模型名。同样只补不清、幂等；缺省时不碰这些接口的示例。
 
 ### 已存在参数的差异检测（`[apis]` 第 3 步）
 
@@ -198,10 +223,26 @@ Apifox 的 `x-apifox-enum`。实测日志：
 
 单次最多 50 个接口（`--max-apis` 可调）。这一步失败只告警，不影响已完成的导入。
 
+## 模块归位（`[modules]`，2026-12-04 加）
+
+OpenAPI 导入新建接口/目录时会落到 `moduleId=0`（模块外），在 Apifox 的模块视图里看不到，
+容易被误认为「没导入成功」。脚本在接口刷新后做一次归位：
+
+1. 拉模块列表，优先 `type=OAS` 的模块作为主模块，否则取第一个；
+2. 拉 `api-folders`（端点是 `/api/v1/projects/{id}/api-folders?type=endpoint`，不是 `/folders`）；
+3. 对 `moduleId=0` 的接口，按本地第一个 tag 在主模块下找同名顶层目录，没有就
+   `POST api-folders`（body：`{name, type:'http', projectId, parentId:0, moduleId}`）；
+4. PUT 接口把 `folderId` 改到该目录，再 GET 验证 `moduleId`。
+
+**已知限制**：Apifox 接口的 `moduleId` 是只读派生字段，PUT 传了也被后端忽略（返回 200 但值不变）。
+所以目录能归到主模块下，接口自身的 `moduleId` 仍为 0，按模块筛选（`endpoint list --module-id`）看不到。
+脚本会明确告警而不是假报成功。**要真正进模块，只能在 Apifox 界面手动移动，或删除接口后重建。
+不要在脚本里反复 PUT 期待它生效。** `--no-reconcile-modules` 可关闭这一步。
+
 ## 环境前置 URL 同步（`[env]`）
 
-权威数据源是 `openapi.yaml` 的 `servers` 块——由 Go 注解 `@servers.url` / `@servers.description`
-生成，`description` 就是 Apifox 环境名。例如：
+权威数据源是 `openapi.yaml` 的 `servers` 块——由 `main.go` 的 `@servers.url` / `@servers.description`
+注解生成，`description` 就是 Apifox 环境名。例如：
 
 ```yaml
 servers:
@@ -258,9 +299,11 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 | `--refresh-schemas` / `--no-refresh-schemas` | 开启 | 导入后是否刷新数据模型 |
 | `--schemas <a,b>` | — | 只核对指定模型 |
 | `--max-schemas <n>` | `30` | 单次最多 PUT 多少模型 |
-| `--refresh-apis` / `--no-refresh-apis` | 开启 | 导入后是否刷新接口名称/说明/响应说明/参数定义 |
+| `--refresh-apis` / `--no-refresh-apis` | 开启 | 导入后是否刷新接口名称/说明/响应说明/参数定义/新增响应码 |
 | `--apis <list>` | — | 只核对指定接口，格式 `"get /path,post /path"` |
 | `--max-apis <n>` | `50` | 单次最多 PUT 多少接口 |
+| `--examples-paths <list>` | — | 为指定接口生成 200 响应示例（单 schema），格式 `"get /path,post /path"` |
+| `--reconcile-modules` / `--no-reconcile-modules` | 开启 | 把 moduleId=0 的新接口按 tag 归到主模块下同名目录（受 Apifox 只读 moduleId 限制，见上文） |
 | `--refresh-env` / `--no-refresh-env` | 开启 | 按 openapi.yaml 的 servers 同步环境前置 URL |
 | `--verify-only` / `--dry-run` | — | 只读校验 / 生成但不发请求 |
 
@@ -270,7 +313,7 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 ## 前置条件
 
 - Node.js 18+（脚本只用内置模块，无第三方依赖）。
-- `swag-apifox` 在 PATH 里；否则用 `--swag-cmd` 指定绝对路径（安装方式见仓库 README）。
+- `swag-apifox` 在 PATH 里（本机：`C:/Users/duhan/.vfox/sdks/golang/packages/bin/swag-apifox`）；否则用 `--swag-cmd` 指定绝对路径。
 - Apifox 已登录：`~/.apifox/config.toml` 有 `access_token`，或设 `APIFOX_ACCESS_TOKEN`。
   未登录时引导用户自己执行 `apifox auth login --with-token <令牌>`。
   **不要索取令牌明文，不要把令牌写进仓库或对话。**
@@ -282,7 +325,7 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 - 模型刷新是逐模型、最小改动的外部写，只在与本地文件确有差异时才 PUT，不会删接口/删模型。
 - 导入是不可逆的外部写操作；执行前脚本会先校验项目名，项目里的手工内容一律保留。
 - 导入前备份拿不到（导出端点返回空，见 `references/apifox-api.md`），所以更要靠 `delete = 0` 核对。
-- 代码改动留在工作区，由使用者自己决定何时提交；不要代为 `git add` / 提交。
+- 用户偏好：代码改动留在工作区，由用户自己 `git add` / 提交；不要代为提交。
 
 ## 排错
 
@@ -302,18 +345,42 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 - `scripts/pipeline.mjs` — 唯一入口：生成 → 校验 sha256 → 导入 → 刷新模型 → 收尾复核。
 - `references/apifox-api.md` — API 端点、请求头、响应结构、排错记录。
 
-## 安装与更新
+## 维护约定：改完必须同步云端镜像
 
-本技能随 `swag-apifox` 仓库的 `skills/swag-apifox-sync/` 分发。安装或升级时，把该目录**整个**复制到 WorkBuddy 的技能目录：
+本技能在用户资料库空间 `KOoPZCyghZwI32f2olTrvU` 有云端副本，标题格式 `swag-apifox-sync/<相对路径>`。
+**每次改完本地文件，都要把对应那一篇整篇覆盖**（不是追加）。链接见下方表格（首次创建后补全）。
 
-```sh
-# macOS / Linux
-cp -r skills/swag-apifox-sync ~/.workbuddy/skills/
+| 本地文件 | 云端链接 |
+| --- | --- |
+| `SKILL.md` | https://www.workbuddy.cn/space/d/34X9QPfF93FnYw0P848I1H |
+| `references/apifox-api.md` | https://www.workbuddy.cn/space/d/BfPcntOIXJNg3m7ALmH6iI |
+| `scripts/pipeline.mjs` | https://www.workbuddy.cn/space/d/duCcK1CZ7k7z5YrTeR841i |
 
-# Windows PowerShell
-Copy-Item -Recurse -Force skills\swag-apifox-sync "$env:USERPROFILE\.workbuddy\skills\"
+```bash
+PY="C:/Users/duhan/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+CD="C:/Program/WorkBuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library/doc/create_doc.py"
+SP="KOoPZCyghZwI32f2olTrvU"
+SK="C:/Users/duhan/.workbuddy/skills/swag-apifox-sync"
+
+# Markdown 两篇：直接整篇覆盖
+"$PY" "$CD" --node-block-id 34X9QPfF93FnYw0P848I1H --space-id "$SP" \
+       --confirm-overwrite --content-file "$SK/SKILL.md"
+"$PY" "$CD" --node-block-id BfPcntOIXJNg3m7ALmH6iI --space-id "$SP" \
+       --confirm-overwrite --content-file "$SK/references/apifox-api.md"
+
+# 脚本：先包一层 ```javascript 围栏，再整篇覆盖（Python 是 Windows 原生程序，路径要带盘符）
+TMP="C:/Users/duhan/AppData/Local/Temp/swag_apifox_mirror_script.md"
+{ printf '> 源文件：`scripts/pipeline.mjs`\n\n```javascript\n'; \
+  cat "$SK/scripts/pipeline.mjs"; printf '```\n'; } > "$TMP"
+"$PY" "$CD" --node-block-id duCcK1CZ7k7z5YrTeR841i --space-id "$SP" \
+       --confirm-overwrite --content-file "$TMP"
 ```
 
-重启 WorkBuddy 会话（或刷新技能列表）后即可使用。若只在某个项目里共享，把目录放到该项目根目录的 `.workbuddy/skills/` 下，作为项目级技能。
-
-维护者改动技能后，把改动同步回仓库的 `skills/swag-apifox-sync/` 并提交；其他人更新仓库后重新安装即可。技能文件里不含任何 Apifox 令牌或固定项目 ID，项目 ID 由使用者在运行时显式提供。
+- 覆盖必须带 `--confirm-overwrite`，且不要传 `--title`（标题不会被改动）。
+- 新增文件用同一工具不带 `--node-block-id`、带 `--title "swag-apifox-sync/<相对路径>"` 创建，
+  把返回链接末段补进上表，并同步 `SKILL.md` 自己那一篇。
+- 令牌、config 内容等凭证绝不写进云端文档；镜像只放技能文件本身。
+- 2026-11-16 重构说明：本技能由 `apifox-openapi-sync` 改名重写而来，旧的本地目录已不存在；
+  旧镜像文档（标题 `apifox-openapi-sync/...`，3 篇）已清空为「已废弃」提示。
+- 注意：资料库的 **节点删除没有 Agent API**（只有 `rename-node` / `move-node`），
+  要真正删掉旧文档只能由用户在网页端操作；不要反复试探删除接口。

@@ -12,6 +12,7 @@ type Config struct {
 	EnumLabelField string
 	StringEnums    bool
 	Enable         map[string]bool
+	Root           string // project root, used by the title transformer to read Go struct tags
 }
 
 // Item is one enum value and its Chinese label.
@@ -25,6 +26,7 @@ type Stats struct {
 	NullCount       int
 	SchemaEnumCount int
 	FieldEnumCount  int
+	TitleCount      int
 }
 
 // SchemaItems keeps the labels of schema-level enums in insertion order.
@@ -55,6 +57,10 @@ type Context struct {
 	Config      Config
 	SchemaItems *SchemaItems
 	Stats       *Stats
+	// TitleLines maps a schema property's declaration line to the title line
+	// reconstructed from its Go struct tag. Nullable consults it so a rebuilt
+	// x-nullable node does not lose a title that was never in swag's output.
+	TitleLines map[int]string
 }
 
 // Transformer is the extension point for new x-apifox-* fields.
@@ -78,6 +84,11 @@ func NewRegistry(cfg Config) *Registry {
 	}
 	if cfg.Enable["enum"] {
 		r.Register(&ApifoxEnum{cfg: cfg})
+	}
+	// title runs before nullable: it records titles for x-nullable nodes so
+	// the rebuild can keep them without two transformers editing the same line.
+	if cfg.Enable["title"] {
+		r.Register(&SchemaTitle{})
 	}
 	if cfg.Enable["nullable"] {
 		r.Register(&Nullable{})
