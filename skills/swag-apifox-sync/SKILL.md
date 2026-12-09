@@ -223,16 +223,32 @@ Apifox 的 `x-apifox-enum`。实测日志：
 
 单次最多 50 个接口（`--max-apis` 可调）。这一步失败只告警，不影响已完成的导入。
 
-## 模块归位（`[modules]`，2026-12-04 加）
+## 模块归位（`[modules]`，2026-12-04 加；2026-12-09 修目录层级 bug）
 
-OpenAPI 导入新建接口/目录时会落到 `moduleId=0`（模块外），在 Apifox 的模块视图里看不到，
+**Apifox 原生支持 tag 层级**：`@Tags 企业/附件` 里的 `/` 会被导入逻辑拆成嵌套目录
+`企业 → 附件`（官方示例 `@Api(tags={"aa/pet"})` 同理）。这一点有实测证据：项目里早期 tag
+`企业/收支账户` 等目录 id 连续、层级正确，是 Apifox 首次导入时自己建的。
+
+所以根目录出现扁平的「企业/附件」是 **bug**，不是 Apifox 的限制。根因在旧版归位逻辑：
+它拿完整 tag 名 `企业/附件` 当成一个**目录名**去 `POST api-folders`（`parentId:0`），把层级拍平了。
+**2026-12-09 已修复**：归位时按 tag 的 `/` 拆成单段，优先复用 Apifox 已建的目录；只有某层
+确实不存在才补建，且严格用「单段名 + 上一段 `id` 作 `parentId`」建，绝不再用完整 tag 名。
+
+OpenAPI 导入新建接口时会落到 `moduleId=0`（模块外），在 Apifox 的模块视图里看不到，
 容易被误认为「没导入成功」。脚本在接口刷新后做一次归位：
 
 1. 拉模块列表，优先 `type=OAS` 的模块作为主模块，否则取第一个；
-2. 拉 `api-folders`（端点是 `/api/v1/projects/{id}/api-folders?type=endpoint`，不是 `/folders`）；
-3. 对 `moduleId=0` 的接口，按本地第一个 tag 在主模块下找同名顶层目录，没有就
-   `POST api-folders`（body：`{name, type:'http', projectId, parentId:0, moduleId}`）；
-4. PUT 接口把 `folderId` 改到该目录，再 GET 验证 `moduleId`。
+2. 拉 `api-folders`（端点是 `/api/v1/projects/{id}/api-folders?type=endpoint`，不是 `/folders`），
+   按 `moduleId + parentId + name` 建索引（模块内模块外都索引）；
+3. 对本地第一个 tag 按 `/` 拆段，从根开始逐段按 `name + parentId` 定位目录，子目录用上一段的
+   `id` 当 `parentId`；**已存在就复用，不存在才补建**（`POST api-folders` body：
+   `{name: 单段名, type:'http', projectId, parentId: 上一段id, moduleId}`）。这里的 `name` 永远是
+   单段（如 `附件`），不是完整 tag（`企业/附件`）——这正是扁平目录 bug 的修复点；
+4. `moduleId=0` 的新接口一律 PUT 到叶子目录；已在模块内的接口，只有当它当前所在目录的
+   完整路径正好等于扁平 tag 名（旧 bug 留下的「企业/附件」目录）时才迁移，避免误改手工归档；
+5. PUT 接口把 `folderId` 改到叶子目录，再 GET 验证 `moduleId`。
+
+旧的扁平目录在 Apifox 里会变成空目录；脚本不删目录，可在界面手动清理。
 
 **已知限制**：Apifox 接口的 `moduleId` 是只读派生字段，PUT 传了也被后端忽略（返回 200 但值不变）。
 所以目录能归到主模块下，接口自身的 `moduleId` 仍为 0，按模块筛选（`endpoint list --module-id`）看不到。
@@ -303,7 +319,7 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 | `--apis <list>` | — | 只核对指定接口，格式 `"get /path,post /path"` |
 | `--max-apis <n>` | `50` | 单次最多 PUT 多少接口 |
 | `--examples-paths <list>` | — | 为指定接口生成 200 响应示例（单 schema），格式 `"get /path,post /path"` |
-| `--reconcile-modules` / `--no-reconcile-modules` | 开启 | 把 moduleId=0 的新接口按 tag 归到主模块下同名目录（受 Apifox 只读 moduleId 限制，见上文） |
+| `--reconcile-modules` / `--no-reconcile-modules` | 开启 | 把接口归到 tag 对应的嵌套目录（优先复用 Apifox 已建的，缺失才按单段补建；受 Apifox 只读 moduleId 限制，见上文） |
 | `--refresh-env` / `--no-refresh-env` | 开启 | 按 openapi.yaml 的 servers 同步环境前置 URL |
 | `--verify-only` / `--dry-run` | — | 只读校验 / 生成但不发请求 |
 
@@ -358,7 +374,7 @@ query / formData 参数一律写 `example(...)`，否则同步到 Apifox 就是�
 
 ```bash
 PY="C:/Users/duhan/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
-CD="C:/Program/WorkBuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library/doc/create_doc.py"
+CD="C:/Program/WorkBuddy/versions/5.12.3/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library/doc/create_doc.py"
 SP="KOoPZCyghZwI32f2olTrvU"
 SK="C:/Users/duhan/.workbuddy/skills/swag-apifox-sync"
 

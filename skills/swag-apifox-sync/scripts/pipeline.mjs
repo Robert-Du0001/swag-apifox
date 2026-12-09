@@ -1600,9 +1600,33 @@ async function refreshApis({ base, project, headers, timeout, ops, schemas, opts
 }
 
 // ---------------------------------------------------------------------------
-// 模块归位：OpenAPI 导入时新建的 tag 目录/接口会落到 moduleId=0（模块外），
-// 在 Apifox 的模块视图里看不到。这里把这类接口按本地 tag 归到主模块下的同名目录。
+// 模块归位：OpenAPI 导入后新接口 moduleId=0（模块外），按模块筛选看不到。
+// 这里把这类接口的 folderId 指到 Apifox 导入时已按 tag 建好的嵌套目录。
+//
+// Apifox 原生支持 tag 里的 "/" 拆层级（企业/附件 → 企业 → 附件），导入时会自动
+// 建好目录树。归位时优先复用这些已建目录；仅当某层缺失才按单段名 + parentId 补建。
+// 旧版 bug 是拿完整 tag 名建顶层目录，把层级拍平成根目录「企业/附件」，已修正。
 // ---------------------------------------------------------------------------
+
+function tagSegments(tag) {
+  return String(tag || '').split('/').map((s) => s.trim()).filter(Boolean);
+}
+
+function folderKey(moduleId, parentId, name) {
+  return `${Number(moduleId || 0)}|${Number(parentId || 0)}|${name}`;
+}
+
+function folderPathById(foldersById, folder) {
+  const names = [];
+  const seen = new Set();
+  let cur = folder;
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    names.unshift(cur.name);
+    cur = foldersById.get(Number(cur.parentId || 0));
+  }
+  return names.join('/');
+}
 
 async function fetchModules({ base, project, headers, timeout }) {
   const r = await request(`${base}/api/v1/projects/${project}/modules`, { headers, timeout });
@@ -1626,12 +1650,18 @@ async function reconcileModules({ base, project, headers, timeout, ops, opts }) 
   if (!modules.length) { console.log('[modules] 项目无模块，跳过归位'); return; }
   // 优先 OAS 模块（OpenAPI 导入对应的模块），否则取第一个。
   const main = modules.find((m) => m.type === 'OAS') || modules[0];
-  const mainId = main.id;
+  const mainId = Number(main.id);
   const folders = await fetchApiFolders({ base, project, headers, timeout });
-  // 主模块下已有的顶层目录：name -> id（parentId=0 且 moduleId=mainId）
-  const byName = new Map();
+  const foldersById = new Map();
+  const folderIndex = new Map();
   for (const f of folders) {
-    if (Number(f.moduleId) === Number(mainId) && !f.parentId && !byName.has(f.name)) byName.set(f.name, f.id);
+    const id = Number(f.id);
+    foldersById.set(id, f);
+    // 目录可能归在主模块下，也可能还留在模块外（moduleId=0），两种都建索引。
+    for (const mid of [Number(f.moduleId || 0), 0]) {
+      const key = folderKey(mid, f.parentId, f.name);
+      if (!folderIndex.has(key)) folderIndex.set(key, f);
+    }
   }
 
   const remote = await fetchRemoteApis({ base, project, headers, timeout });
@@ -1640,31 +1670,61 @@ async function reconcileModules({ base, project, headers, timeout, ops, opts }) 
   let skipped = 0;
   let moduleUnsupported = false;
   const notes = [];
+
+  // 按 tag 路径定位叶子目录：优先复用 Apifox 导入时已按 "/" 拆好的嵌套目录；
+  // 只有某一层不存在时才补建，且严格按单段名 + parentId 建（绝不用完整 tag 名当目录名）。
+  // 旧版 bug 就是拿完整 tag 名建顶层目录，把层级拍平成「企业/附件」。
+  const ensureFolderChain = async (segments) => {
+    let parentId = 0;
+    const createdNames = [];
+    for (const name of segments) {
+      let folder = folderIndex.get(folderKey(mainId, parentId, name))
+        || folderIndex.get(folderKey(0, parentId, name));
+      if (!folder) {
+        const createdRes = await request(`${base}/api/v1/projects/${project}/api-folders`, {
+          method: 'POST', timeout, headers,
+          body: JSON.stringify({ name, type: 'http', projectId: Number(project), parentId, moduleId: mainId }),
+        });
+        if (createdRes.status < 200 || createdRes.status >= 300 || !createdRes.json?.success) {
+          notes.push(`建目录「${name}」失败 HTTP ${createdRes.status}`);
+          return null;
+        }
+        folder = createdRes.json.data;
+        if (!folder?.id) { notes.push(`建目录「${name}」返回无 id`); return null; }
+        const id = Number(folder.id);
+        folderIndex.set(folderKey(mainId, parentId, name), folder);
+        foldersById.set(id, folder);
+        created++;
+        createdNames.push(name);
+      }
+      parentId = Number(folder.id);
+    }
+    if (createdNames.length) notes.push(`补建目录「${createdNames.join(' / ')}」`);
+    return foldersById.get(parentId);
+  };
+
   for (const [key, op] of ops) {
     const listed = remote.get(key);
     if (!listed) continue;
-    // 只处理 moduleId=0 的模块外接口；已在模块内的不动（避免误改手工归档）。
-    if (Number(listed.moduleId || 0) !== 0) continue;
-    const tag = (op.tags || [])[0];
-    if (!tag) { skipped++; continue; }
+    const segments = tagSegments((op.tags || [])[0]);
+    if (!segments.length) { skipped++; continue; }
+    const tag = segments.join('/');
+    const targetFolder = await ensureFolderChain(segments);
+    if (!targetFolder) { skipped++; continue; }
+    const targetFolderId = Number(targetFolder.id);
 
-    let folderId = byName.get(tag);
-    if (!folderId) {
-      const createdRes = await request(`${base}/api/v1/projects/${project}/api-folders`, {
-        method: 'POST', timeout, headers,
-        body: JSON.stringify({ name: tag, type: 'http', projectId: Number(project), parentId: 0, moduleId: mainId }),
-      });
-      if (createdRes.status < 200 || createdRes.status >= 300 || !createdRes.json?.success) {
-        skipped++;
-        notes.push(`${key}：建目录「${tag}」失败 HTTP ${createdRes.status}`);
-        continue;
-      }
-      folderId = createdRes.json.data?.id;
-      if (!folderId) { skipped++; notes.push(`${key}：建目录「${tag}」返回无 id`); continue; }
-      byName.set(tag, folderId);
-      created++;
-      notes.push(`建目录「${tag}」`);
+    const listedModuleId = Number(listed.moduleId || 0);
+    const listedFolderId = Number(listed.folderId || 0);
+    if (listedModuleId === mainId && listedFolderId === targetFolderId) continue;
+
+    // moduleId=0（新导入）一律归位；已在模块内的，仅当它还在旧的扁平 tag 目录
+    // （目录路径正好等于完整 tag）时才迁移，避免误改用户手工归档的目录。
+    let shouldMove = listedModuleId === 0;
+    if (!shouldMove) {
+      const currentFolder = foldersById.get(listedFolderId);
+      if (currentFolder && folderPathById(foldersById, currentFolder) === tag) shouldMove = true;
     }
+    if (!shouldMove) continue;
 
     const detailRes = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, { headers, timeout });
     if (detailRes.status !== 200 || !detailRes.json?.success || !detailRes.json.data?.id) {
@@ -1677,7 +1737,7 @@ async function reconcileModules({ base, project, headers, timeout, ops, opts }) 
       requestBody: cur.requestBody, responses: cur.responses || [],
       responseExamples: cur.responseExamples || [], status: cur.status,
       auth: cur.auth, securityScheme: cur.securityScheme,
-      moduleId: mainId, folderId,
+      moduleId: mainId, folderId: targetFolderId,
       oasExtensions: cur.oasExtensions,
     });
     const put = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, {
@@ -1691,21 +1751,21 @@ async function reconcileModules({ base, project, headers, timeout, ops, opts }) 
     // 重新 GET 验证；没生效就告警并停手，避免每次同步都做无效 PUT。
     const verify = await request(`${base}/api/v1/projects/${project}/http-apis/${listed.id}`, { headers, timeout });
     const realModuleId = Number(verify.json?.data?.moduleId || 0);
-    if (realModuleId !== Number(mainId)) {
+    if (realModuleId !== mainId) {
       moduleUnsupported = true;
       skipped++;
-      notes.push(`${key}：目录已归到「${tag}」，但接口 moduleId 仍为 ${realModuleId}（Apifox 不允许改，见下方提示）`);
+      notes.push(`${key}：目录已归到「${segments.join(' / ')}」，但接口 moduleId 仍为 ${realModuleId}（Apifox 不允许改，见下方提示）`);
       continue;
     }
     moved++;
-    notes.push(`${key} → 「${main.name}」/「${tag}」`);
+    notes.push(`${key} → 「${main.name}」/${segments.join(' / ')}`);
   }
   for (const n of notes) console.log(`[modules] ${n}`);
   if (moduleUnsupported) {
     console.warn('[modules] 注意：Apifox 接口的 moduleId 是只读派生字段，API 无法直接改。'
       + '接口已归到主模块下的目录，但按模块筛选仍可能看不到；需在 Apifox 界面手动移动，或删除接口后重新导入。');
   }
-  console.log(`[modules] 归位完成：移动 ${moved} / 建目录 ${created} / 跳过 ${skipped}（主模块「${main.name}」id=${mainId}）`);
+  console.log(`[modules] 归位完成：移动 ${moved} / 补建目录 ${created} / 跳过 ${skipped}（主模块「${main.name}」id=${mainId}）`);
 }
 
 // ---------------------------------------------------------------------------
