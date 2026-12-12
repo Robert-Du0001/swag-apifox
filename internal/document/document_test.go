@@ -181,3 +181,21 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+func TestDescriptionTextFoldedQuotedWithEscapedTab(t *testing.T) {
+	// swag writes descriptions containing a real tab as a folded double-quoted
+	// scalar. Only the first line is stored in Props.Value; DescriptionText
+	// must gather the continuation so the value can be decoded.
+	lines := []string{
+		"    scan_layout:",
+		`      description: "扫描布局\n\t* 0 - 非挂载目录\n\t* 1 - 按原目录布局\n\t* 2 -`,
+		"        平铺扫描\"",
+		"      type: integer",
+	}
+	n := Node{Start: 0, End: 3, Indent: 4, Key: "scan_layout"}
+	got := DescriptionText(lines, n, ReadNode(lines, n))
+	want := "扫描布局\n * 0 - 非挂载目录\n * 1 - 按原目录布局\n * 2 - 平铺扫描"
+	if got != want {
+		t.Fatalf("DescriptionText() = %q, want %q", got, want)
+	}
+}

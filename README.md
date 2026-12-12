@@ -33,7 +33,7 @@ swag v2 生成的 OpenAPI 3.1 里，有四处信息 Apifox 用不上：
 | `x-example` | swag 丢弃数组的 `example()`，只能靠参数扩展带出示例 | 改名成 `example`，`[a,b]` 展开成 YAML 列表 |
 | Go 字段的 `title:"..."` | swag v2 的 OpenAPI 3.1 解析器不读这个 tag | 从源码读取并写回 schema 属性的 `title:` |
 
-此外还能从字段注释、`@Param ... Enums(...)`、中文说明（`1-禁用，2-启用`、`+ 日常收支：1`）、query 参数父级 description、`$ref` 指向的 schema 等位置补全枚举标签。
+枚举值只认 swag 生成的 `enum` 字段（来自 DTO tag 的 `enums`），不从描述文字推断；中文标签按 swag v2 官方的 `* value - 描述` 注释行读取，也支持 `x-enum-comments` 和 `$ref` 指向的 schema。
 
 ## 特性
 
@@ -195,7 +195,6 @@ node ~/.workbuddy/skills/swag-apifox-sync/scripts/pipeline.mjs --project <项目
 | `-- <swag 参数>`         | 无                                               | 仅 `build`：`--` 之后的全部内容原样交给 `swag init`；不传即只跑基础命令                     |
 | `--skip-swag`           | 关                                               | 仅 `build`：不跑 swag，按 `docs/swagger.yaml` → `docs/openapi.yaml` 取已有文档 |
 | `--keep-swagger`        | 关                                               | 仅 `build`：保留 `docs/swagger.yaml`                                    |
-| `--string-enums`        | 关                                               | 额外解析字符串枚举值（如 `ASC-升序`）；默认关闭以保持字节兼容                                |
 | `--strict`              | 关                                               | 校验 `enum` 与 `x-apifox-enum` 条目数一致、无空标签，不一致则非零退出                     |
 | `--quiet`               | 关                                               | 静默 swag 输出与统计块                                                       |
 | `--verbose`             | 关                                               | 额外打印实际执行的完整 swag 命令行                                                 |
@@ -263,14 +262,19 @@ swag-apifox build -- "--exclude './vendor dir' --parseDepth 1"
        name: ''
        description: 禁用
    ```
-4. **字段/参数级枚举**：从字段注释、`@Param ... Enums(...)`、内联中文说明（`1-禁用，2-启用`、`+ 日常收支：1`）、query 参数父级 description、`$ref` 指向的 schema，以及「唯一最佳匹配」推断中补全标签；必要时顺带生成 `enum:` 块。
+4. **字段/参数级枚举**：**枚举值只来自 swag 生成的 `enum:` 字段**（DTO 上的 `enums` tag），工具不生成 `enum:` 块，也不从描述文字推断枚举值。中文标签按 swag v2 官方的「Add a description for enum items」写法读取——即字段注释里的 `* value - 描述` 行：
 
-   标签从哪个字符开始由正则决定，**到哪里结束则由 `internal/labels/scanLabelEnd` 逐字符扫描决定**（正则只能一个字符一个字符地看，表达不了「括号要配对」）：
-   - 括号外的空白、`，`、`,`、`、`、`；`、`;`、`/`、`。` 结束标签；
-   - `（`/`(` 与 `）`/`)` 按层数配对，**括号内的分隔符不截断标签**：`3 只读（0 = 不改；管理员永远是 1）` 的标签是整段，不会被 `；` 切掉；
-   - 没有对应开头的 `）`/`)` 视为终点（它属于标签外面的文字）；扫描到文本结尾还留着未闭合的 `（` 时，**左括号及其后的内容整段丢弃**（`1 启用（默认` → `启用`）。
+   ```go
+   // 扫描布局
+   // * 0 - 非挂载目录
+   // * 1 - 按原目录布局
+   // * 2 - 平铺扫描
+   ScanLayout int `enums:"0,1,2"`
+   ```
 
-   也就是说括号里的补充说明只有「整段保留」和「整段丢弃」两种结果，不会出现 `读写（默认` 这种半个括号。
+   swag 把这些行原样放进字段 description，工具用 `internal/labels.ParseSwagEnumItems` 严格解析（`^\s*\*\s+值\s*[-:：]\s*描述$`），按值对齐成 `x-apifox-enum`。query/form 参数的 description 在父级 list item 上（含块标量 `|-`），`$ref` 字段则借用 Step 1 已解析的 schema 枚举标签。
+
+   **普通散文不再被解析**：`状态：1-禁用，2-启用` 这类文字不会产生枚举、也不会产生标签；一个字段有 `enum` 但没写 `* value - 描述` 时，标签留空，绝不猜测。这样 Apifox 里的枚举始终和 swag 文档里的 `enum` 一一对应。
 5. **`x-example` → `example`**：swag 的 `example()` 对数组/对象类型直接丢弃（`defineType` 不认 array），参数扩展却能留下，所以 `extensions(x-example=[a,b])` 会出现在参数的 `schema` 里。工具把它改名成 `example`，方括号形式展开成 YAML 列表，数组参数也能有示例：
    ```yaml
    schema:
@@ -282,8 +286,9 @@ swag-apifox build -- "--exclude './vendor dir' --parseDepth 1"
    方括号不只是语法糖：`splitNotWrapped` 只在括号内保留逗号，没有它扩展会被拆成多个键。
 6. **幂等剥离**：每次运行先删掉上一轮生成的 `x-apifox-enum` 块（保留 `enum:`），再重新生成。
    唯一例外是 operation 节点：它上面的 `enum` 只可能来自接口描述的误判，会连同 `x-apifox-enum` 一起删掉。
-7. **operation 描述不解析成枚举**：接口（有 `responses` 的节点）的 `description` 一律跳过枚举检测。
-   否则 `code=200 成功，code=400 订单不存在` 这类说明会被当成 `enum: [200, 400]`，在 Apifox 接口标题下方渲染出一个错误的枚举框。
+7. **不从散文推断枚举**：接口（有 `responses` 的节点）一律跳过；其余节点也只认 swag 生成的 `enum:` 字段，
+   不再从 `code=200 成功，code=400` 或 `1-禁用，2-启用` 这类说明文字里猜测枚举值。
+   这样接口标题下方不会再渲染出错误的枚举框，字段枚举也始终和 swag 的 `enum` 一致。
 
 默认启用 `example`、`enum`、`title`、`nullable` 四个 transformer。Apifox 导出里还有 `x-apifox-name`、`x-apifox-ordering`、`x-apifox-mock`、`x-apifox-orders`、`x-apifox-refs` 等字段，可按下面的方式扩展。
 
@@ -331,7 +336,7 @@ diff -u <基准文件> /tmp/candidate.yaml
 
 - 输入是 **swag v2 在 `--v3.1 --ot yaml` 下的产物**；换 swag 版本或输出格式后，用上面的 `diff` 命令重新确认缩进假设。
 - 默认只输出 YAML；JSON 输出暂不支持。
-- 默认只识别数字型枚举值，`--string-enums` 打开后才解析字符串值（且会改变产物字节）。
+- 枚举值只来自 swag 生成的 `enum:` 字段；标签只从 `* value - 描述` 注释行读取，数字值和字符串值（`asc` / `ASC`）都支持。
 - 默认生成 `x-apifox-enum`、`type: 'null'` 和 `example`（由 `x-example` 转来）三类内容；其余 `x-apifox-*` 通过 transformer 扩展。
 
 ## 发版

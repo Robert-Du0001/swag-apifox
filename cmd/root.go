@@ -54,7 +54,6 @@ func init() {
 	f.StringVar(&cfg.EnumLabelField, "enum-label-field", "description", "where to write the Chinese enum label: description, name or both")
 	f.StringVar(&cfg.Swag, "swag", "swag", "swag executable (PATH name or absolute path)")
 	f.StringArrayVar(&cfg.Enable, "enable", nil, "transformer to enable (repeatable; default: example,enum,title,nullable)")
-	f.BoolVar(&cfg.StringEnums, "string-enums", false, "also parse non-numeric enum values such as ASC-升序")
 	f.BoolVar(&cfg.Strict, "strict", false, "fail when enum and x-apifox-enum disagree")
 	f.BoolVar(&cfg.Quiet, "quiet", false, "suppress swag output and the statistics block")
 	f.BoolVar(&cfg.Verbose, "verbose", false, "also print the full swag command line")

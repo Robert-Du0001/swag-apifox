@@ -14,7 +14,7 @@ import (
 const sampleYAML = `components:
   schemas:
     models.Status:
-      description: 状态：1-禁用，2-启用
+      description: 状态
       enum:
       - 1
       - 2
@@ -36,7 +36,11 @@ paths:
   /companies:
     get:
       parameters:
-      - description: 类型：0-全部，1-日常收支，2-内部转账
+      - description: |-
+          类型
+          * 0 - 全部
+          * 1 - 日常收支
+          * 2 - 内部转账
         in: query
         name: bus_type
         schema:

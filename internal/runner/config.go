@@ -21,7 +21,6 @@ type Config struct {
 	Swag           string   // swag executable
 	SwagArgs       []string // build only: arguments written after "--", passed through to swag init
 	Enable         []string // enabled transformers
-	StringEnums    bool     // also parse non-numeric enum values (ASC-升序 etc.)
 	Strict         bool     // validate enum / x-apifox-enum consistency
 	Color          string   // auto | always | never
 	Quiet          bool

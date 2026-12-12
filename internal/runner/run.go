@@ -69,7 +69,6 @@ func swagOutput(cfg Config, log *swagLog) (string, func(), error) {
 func Transform(doc *document.Document, cfg Config) (*transform.Stats, error) {
 	tcfg := transform.Config{
 		EnumLabelField: cfg.EnumLabelField,
-		StringEnums:    cfg.StringEnums,
 		Enable:         map[string]bool{},
 		Root:           cfg.Root,
 	}

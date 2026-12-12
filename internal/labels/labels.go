@@ -4,6 +4,7 @@ package labels
 
 import (
 	"regexp"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -56,10 +57,6 @@ var (
 	// label start and decides the real end (balanced brackets, see below).
 	reAlt = regexp.MustCompile(`([0-9]+)\s*[-\x{2014}:\x{FF1A}]\s*([^\s\x{FF0C},\x{3001}\x{FF1B};/\x{FF09})]*)|([0-9]+)\s+([\x{4e00}-\x{9fff}][^\s\x{FF0C},\x{3001}\x{FF1B};/\x{FF09})]*)`)
 	reHan = regexp.MustCompile(`[\x{4e00}-\x{9fff}]`)
-
-	// Optional enhancement: string-valued enums such as "ASC-升序" or
-	// "zm-众马". Off by default so the default output stays byte-identical.
-	reStringEnum = regexp.MustCompile(`([A-Za-z][A-Za-z0-9_.\-]*)\s*[-\x{2014}:\x{FF1A}]\s*([\p{Han}][^\s\x{FF0C},\x{3001}\x{FF1B};/\x{FF09})]*)`)
 
 	reParentDesc = regexp.MustCompile(`^\s*-\s+description:\s*(.*)$`)
 )
@@ -123,8 +120,8 @@ func scanLabelEnd(text string, start int) int {
 }
 
 // isLabelSeparator reports whether r ends a label when it appears outside
-// brackets. The set matches the negated classes in reAlt / reStringEnum, plus
-// the CJK full stop so "只读（管理员恒为 1）。" does not keep the trailing 。
+// brackets. The set matches the negated class in reAlt, plus the CJK full stop
+// so "只读（管理员恒为 1）。" does not keep the trailing 。
 func isLabelSeparator(r rune) bool {
 	switch r {
 	case ' ', '\t', '\n', '\r', '\v', '\f', '\u00A0', '\u3000',
@@ -155,17 +152,6 @@ func altPairs(text string) []pair {
 	return out
 }
 
-// stringEnumPairs extracts the "ASC-升序" form.
-func stringEnumPairs(text string) []pair {
-	matches := reStringEnum.FindAllStringSubmatchIndex(text, -1)
-	out := make([]pair, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, pair{value: text[m[2]:m[3]], label: text[m[4]:scanLabelEnd(text, m[4])]})
-	}
-
-	return out
-}
-
 // Parse reproduces Get-EnumLabels. Two passes:
 //  1. "+ name: value" pairs (label does not have to be Chinese).
 //  2. Only when fewer than 2 pairs were found, "value-label" pairs whose
@@ -174,7 +160,7 @@ func stringEnumPairs(text string) []pair {
 // Pass 1 and 2 differ in how the label is delimited: rePlus only ever reads up
 // to the colon (no brackets involved), while pass 2 rebuilds the label with
 // scanLabelEnd so a parenthetical aside is kept or dropped as a whole.
-func Parse(text string, stringEnums bool) *Ordered {
+func Parse(text string) *Ordered {
 	result := NewOrdered()
 	for _, m := range rePlus.FindAllStringSubmatch(text, -1) {
 		result.Set(m[2], m[1])
@@ -189,28 +175,77 @@ func Parse(text string, stringEnums bool) *Ordered {
 		}
 		result.AddMissing(alt)
 	}
-	if stringEnums {
-		extra := NewOrdered()
-		for _, p := range stringEnumPairs(text) {
-			extra.Set(p.value, p.label)
-		}
-		result.AddMissing(extra)
-	}
 	return result
 }
 
 // ParentDescription walks back at most 8 lines from a schema node to find the
 // "- description:" line of a query/form parameter. swag puts the parameter
 // description on the parent list item while enum lives inside schema.
+//
+// When the description is a block scalar ("|-"), the bullet lines live on the
+// following, deeper-indented lines; collect those too so swag v2's
+// "* value - label" comments are visible.
 func ParentDescription(lines []string, start int) string {
 	stop := start - 8
 	if stop < 0 {
 		stop = 0
 	}
 	for u := start - 1; u >= stop && u >= 0 && u < len(lines); u-- {
-		if m := reParentDesc.FindStringSubmatch(lines[u]); m != nil {
-			return m[1]
+		m := reParentDesc.FindStringSubmatch(lines[u])
+		if m == nil {
+			continue
 		}
+		val := strings.TrimSpace(m[1])
+		if !strings.HasPrefix(val, "|") && !strings.HasPrefix(val, ">") {
+			return val
+		}
+		// Block scalar: gather following lines indented deeper than the
+		// "- description:" line itself.
+		base := len(lines[u]) - len(strings.TrimLeft(lines[u], " \t"))
+		var buf []string
+		for j := u + 1; j < len(lines) && j <= start+8; j++ {
+			if strings.TrimSpace(lines[j]) == "" {
+				continue
+			}
+			ind := len(lines[j]) - len(strings.TrimLeft(lines[j], " \t"))
+			if ind <= base {
+				break
+			}
+			buf = append(buf, strings.TrimSpace(lines[j]))
+		}
+		return strings.Join(buf, "\n")
 	}
 	return ""
+}
+
+// reSwagEnumItem matches swag v2's documented "add a description for enum
+// items" comment form (https://github.com/swaggo/swag#add-a-description-for-enum-items):
+//
+//	// Sort order:
+//	// * asc - Ascending, from A to Z.
+//	// * desc - Descending, from Z to A.
+//	Order string `enums:"asc,desc"`
+//
+// swag copies those bullet lines verbatim into the field description. Only an
+// explicit "* value - description" line is accepted here; ordinary prose such
+// as "状态：1-禁用，2-启用" is NOT parsed. This keeps enum labels strictly tied
+// to what the developer wrote in the swag-sanctioned form.
+var reSwagEnumItem = regexp.MustCompile(`^\s*\*\s+([^\s]+)\s+[-—:：]\s+(.+?)\s*$`)
+
+// ParseSwagEnumItems extracts value -> Chinese label pairs from the bullet
+// lines that swag v2 emits for enum item descriptions. It deliberately ignores
+// free-form text so a label can never be inferred from prose.
+func ParseSwagEnumItems(text string) *Ordered {
+	result := NewOrdered()
+	if strings.TrimSpace(text) == "" {
+		return result
+	}
+	for _, line := range strings.Split(text, "\n") {
+		m := reSwagEnumItem.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		result.Set(m[1], strings.TrimSpace(m[2]))
+	}
+	return result
 }

@@ -10,7 +10,6 @@ import (
 // Config is the transform-layer view of the CLI options.
 type Config struct {
 	EnumLabelField string
-	StringEnums    bool
 	Enable         map[string]bool
 	Root           string // project root, used by the title transformer to read Go struct tags
 }

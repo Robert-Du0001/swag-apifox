@@ -65,6 +65,23 @@ func DescriptionText(lines []string, n Node, info *NodeInfo) string {
 		return ""
 	}
 	raw := p.Value
+	// swag emits descriptions containing a real tab as a double-quoted scalar
+	// with \n escapes. When the value is too long it folds onto continuation
+	// lines; p.Value only holds the first line, so the closing quote is missing
+	// and the regexp below would never match. Collect the folded lines first.
+	if strings.HasPrefix(raw, `"`) && !strings.HasSuffix(raw, `"`) {
+		di := Indent(lines[p.Index])
+		for j := p.Index + 1; j <= n.End && j < len(lines); j++ {
+			if Indent(lines[j]) <= di && !IsBlank(lines[j]) {
+				break
+			}
+			part := strings.TrimSpace(lines[j])
+			raw += " " + part
+			if strings.HasSuffix(part, `"`) {
+				break
+			}
+		}
+	}
 	if reBlockScalar.MatchString(raw) {
 		di := Indent(lines[p.Index])
 		var buf []string

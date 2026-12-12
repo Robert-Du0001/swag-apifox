@@ -53,9 +53,14 @@ func TestNullableRebuild(t *testing.T) {
 	}
 }
 
+// enumNode is swag v2's documented form: the enum values come from swag's
+// `enum:` list and the Chinese labels come from the "* value - label" lines.
 var enumNode = []string{
 	"    models.Status:",
-	"      description: 状态：1-禁用，2-启用",
+	"      description: |-",
+	"        状态",
+	"        * 1 - 禁用",
+	"        * 2 - 启用",
 	"      enum:",
 	"      - 1",
 	"      - 2",
@@ -244,5 +249,49 @@ func TestStripRemovesStaleOperationEnum(t *testing.T) {
 	got := d.Text()
 	if strings.Contains(got, "enum:") || strings.Contains(got, "x-apifox-enum") {
 		t.Fatalf("stale operation enum not stripped:/n%s", got)
+	}
+}
+
+func TestEnumNeverInferredFromProse(t *testing.T) {
+	// A description like "状态：1-禁用，2-启用" must NOT create an enum on a
+	// field that swag did not mark with an `enums` tag. Enum values come only
+	// from swag's `enum:` list.
+	lines := []string{
+		"    status:",
+		"      description: 状态：1-禁用，2-启用",
+		"      type: integer",
+	}
+	d, st := runTransform(t, lines, baseConfig("description"))
+	got := d.Text()
+	if strings.Contains(got, "enum:") || strings.Contains(got, "x-apifox-enum") {
+		t.Fatalf("prose must not become an enum:/n%s", got)
+	}
+	if st.FieldEnumCount != 0 {
+		t.Fatalf("FieldEnumCount = %d, want 0", st.FieldEnumCount)
+	}
+}
+
+func TestEnumWithoutSwagCommentsHasEmptyLabels(t *testing.T) {
+	// swag produced an enum (from an `enums` tag) but the developer did not
+	// write "* value - label" comments: emit x-apifox-enum with empty labels,
+	// never guess them from the enum values or other prose.
+	lines := []string{
+		"    status:",
+		"      description: 状态",
+		"      enum:",
+		"      - 1",
+		"      - 2",
+		"      type: integer",
+	}
+	d, st := runTransform(t, lines, baseConfig("description"))
+	got := d.Text()
+	if !strings.Contains(got, "x-apifox-enum:") {
+		t.Fatalf("missing x-apifox-enum:/n%s", got)
+	}
+	if st.FieldEnumCount != 1 {
+		t.Fatalf("FieldEnumCount = %d, want 1", st.FieldEnumCount)
+	}
+	if strings.Contains(got, "description: 禁用") || strings.Contains(got, "description: 启用") {
+		t.Fatalf("labels must be empty without swag comments:/n%s", got)
 	}
 }
